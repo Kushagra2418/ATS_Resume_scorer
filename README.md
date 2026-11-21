@@ -25,6 +25,8 @@ ATS_Resume_scorer/
 ├── backend/              FastAPI app, NLP services, API routes
 ├── frontend/             Streamlit app, views, components
 ├── jupyter notebook/     Research and dataset preparation
+├── datasets/             Processed data and resume embeddings
+├── dataset.xlsx          Original resume and job description dataset
 ├── requirements.txt      Combined backend + frontend dependencies
 └── .gitignore            Files excluded from source control
 ```
