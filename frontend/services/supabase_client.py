@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import urlparse
+import httpx
 import streamlit as st
 from supabase import Client, create_client
 
@@ -30,7 +31,7 @@ def _secret(key: str, section: str = 'supabase') -> str:
 def _project_url() -> str:
     url = _secret('SUPABASE_URL') or os.getenv('SUPERBASE_URL', '')
     if url.startswith(('https://', 'http://')):
-        return url
+        return url.rstrip('/')
 
     # Older local .env files may contain the pooler DSN under the misspelled
     # SUPERBASE_URL key instead of the Supabase API URL.
@@ -89,16 +90,65 @@ def _session_dict(session, user) -> Dict[str, Any]:
     }
 
 
+def _normalize_email(email: str) -> str:
+    return (email or '').strip().lower()
+
+
+def _validate_credentials(email: str, password: str, *, is_signup: bool = False) -> str | None:
+    if not email:
+        return 'Please enter your email address.'
+    if '@' not in email or '.' not in email.split('@')[-1]:
+        return 'Please enter a valid email address.'
+    if not password:
+        return 'Please enter your password.'
+    if is_signup and len(password) < 6:
+        return 'Password too short (minimum 6 characters).'
+    return None
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _fetch_auth_settings(supabase_url: str, anon_key: str) -> Dict[str, Any] | None:
+    """Fetch public Supabase Auth settings (cached for 5 minutes)."""
+    try:
+        resp = httpx.get(
+            f'{supabase_url.rstrip("/")}/auth/v1/settings',
+            headers={'apikey': anon_key},
+            timeout=5,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict):
+                return data
+    except Exception as exc:
+        logger.warning(f'Failed to fetch Supabase auth settings: {exc}')
+    return None
+
+
+def is_google_oauth_enabled() -> bool:
+    """Return True only when Google OAuth is enabled in Supabase Auth settings."""
+    if _missing_config():
+        return False
+    settings = _fetch_auth_settings(SUPABASE_URL, SUPABASE_ANON_KEY)
+    if not settings:
+        return False
+    external = settings.get('external') or {}
+    return bool(external.get('google', False))
+
+
 def sign_in_with_password(email: str, password: str) -> Dict[str, Any]:
     err = _missing_config()
     if err:
         return {'error': err}
+    normalized_email = _normalize_email(email)
+    validation_err = _validate_credentials(normalized_email, password)
+    if validation_err:
+        return {'error': validation_err}
     try:
         resp = get_client().auth.sign_in_with_password(
-            {'email': email, 'password': password}
+            {'email': normalized_email, 'password': password}
         )
         if not resp.session or not resp.user:
-            return {'error': 'Invalid credentials'}
+            return {'error': 'Wrong email or password.'}
         return _session_dict(resp.session, resp.user)
     except Exception as exc:
         logger.warning(f'sign_in_with_password failed: {exc}')
@@ -109,15 +159,102 @@ def sign_up_with_password(email: str, password: str) -> Dict[str, Any]:
     err = _missing_config()
     if err:
         return {'error': err}
+    normalized_email = _normalize_email(email)
+    validation_err = _validate_credentials(normalized_email, password, is_signup=True)
+    if validation_err:
+        return {'error': validation_err}
     try:
-        resp = get_client().auth.sign_up({'email': email, 'password': password})
+        resp = get_client().auth.sign_up(
+            {'email': normalized_email, 'password': password}
+        )
         if resp.session and resp.user:
             return _session_dict(resp.session, resp.user)
         if resp.user:
-            return {'pending_confirmation': True, 'email': email}
-        return {'error': 'Sign-up failed'}
+            # When email confirmations are enabled, Supabase returns a user with
+            # an empty `identities` list if the email is already registered.
+            identities = getattr(resp.user, 'identities', None)
+            if identities is not None and len(identities) == 0:
+                return {
+                    'error': (
+                        'An account with this email already exists — try signing in '
+                        'or use Forgot password.'
+                    )
+                }
+            return {'pending_confirmation': True, 'email': normalized_email}
+        return {'error': 'Sign-up failed. Please try again.'}
     except Exception as exc:
         logger.warning(f'sign_up failed: {exc}')
+        return {'error': _humanize(exc)}
+
+
+def resend_confirmation_email(email: str) -> Dict[str, Any]:
+    err = _missing_config()
+    if err:
+        return {'error': err}
+    normalized_email = _normalize_email(email)
+    if not normalized_email or '@' not in normalized_email:
+        return {'error': 'Please enter a valid email address.'}
+    try:
+        get_client().auth.resend(
+            {
+                'type': 'signup',
+                'email': normalized_email,
+                'options': {'email_redirect_to': OAUTH_REDIRECT_URL},
+            }
+        )
+        return {'sent': True, 'email': normalized_email}
+    except Exception as exc:
+        logger.warning(f'resend_confirmation_email failed: {exc}')
+        return {'error': _humanize(exc)}
+
+
+def reset_password_for_email(email: str) -> Dict[str, Any]:
+    err = _missing_config()
+    if err:
+        return {'error': err}
+    normalized_email = _normalize_email(email)
+    if not normalized_email or '@' not in normalized_email:
+        return {'error': 'Please enter a valid email address.'}
+    try:
+        get_client().auth.reset_password_for_email(
+            normalized_email,
+            {'redirect_to': OAUTH_REDIRECT_URL},
+        )
+        return {'sent': True, 'email': normalized_email}
+    except Exception as exc:
+        logger.warning(f'reset_password_for_email failed: {exc}')
+        return {'error': _humanize(exc)}
+
+
+def update_password(access_token: str, new_password: str) -> Dict[str, Any]:
+    err = _missing_config()
+    if err:
+        return {'error': err}
+    if not access_token:
+        return {'error': 'You must be signed in to update your password.'}
+    if not new_password or len(new_password) < 6:
+        return {'error': 'Password too short (minimum 6 characters).'}
+    try:
+        resp = httpx.put(
+            f'{SUPABASE_URL.rstrip("/")}/auth/v1/user',
+            headers={
+                'apikey': SUPABASE_ANON_KEY,
+                'Authorization': f'Bearer {access_token}',
+                'Content-Type': 'application/json',
+            },
+            json={'password': new_password},
+            timeout=10,
+        )
+        if resp.status_code >= 400:
+            try:
+                body = resp.json()
+                detail = body.get('msg') or body.get('error_description') or body.get('message') or resp.text
+            except Exception:
+                detail = resp.text
+            raise RuntimeError(detail)
+        return {'updated': True}
+    except Exception as exc:
+        logger.warning(f'update_password failed: {exc}')
         return {'error': _humanize(exc)}
 
 
@@ -125,6 +262,8 @@ def google_oauth_url() -> Dict[str, Any]:
     err = _missing_config()
     if err:
         return {'error': err}
+    if not is_google_oauth_enabled():
+        return {'error': 'Google provider is not enabled in Supabase Auth settings.'}
     try:
         resp = get_client().auth.sign_in_with_oauth({
             'provider': 'google',
@@ -137,7 +276,7 @@ def google_oauth_url() -> Dict[str, Any]:
 
 
 def exchange_code_for_session(auth_code: str) -> Dict[str, Any]:
-    """Called once after the OAuth provider redirects back with `?code=...`."""
+    """Called once after the OAuth or recovery link redirects back with `?code=...`."""
     err = _missing_config()
     if err:
         return {'error': err}
@@ -151,8 +290,12 @@ def exchange_code_for_session(auth_code: str) -> Dict[str, Any]:
             'redirect_to': OAUTH_REDIRECT_URL,
         })
         if not resp.session or not resp.user:
-            return {'error': 'OAuth exchange returned no session'}
-        return _session_dict(resp.session, resp.user)
+            return {'error': 'Auth link exchange returned no session.'}
+        data = _session_dict(resp.session, resp.user)
+        redirect_type = getattr(resp, 'redirect_type', None)
+        if redirect_type:
+            data['redirect_type'] = redirect_type
+        return data
     except Exception as exc:
         logger.warning(f'exchange_code_for_session failed: {exc}')
         return {'error': _humanize(exc)}
@@ -169,11 +312,37 @@ def sign_out() -> None:
 
 def _humanize(exc: Exception) -> str:
     msg = str(exc)
-    # supabase errors arrive as "<status>: {json blob}" — surface the human bit
-    if 'invalid_grant' in msg.lower() or 'invalid login' in msg.lower():
-        return 'Wrong email or password'
-    if 'user already registered' in msg.lower() or 'already been registered' in msg.lower():
-        return 'An account with this email already exists — try signing in'
-    if 'password should be at least' in msg.lower():
-        return 'Password too short (Supabase default is 6 characters)'
+    low = msg.lower()
+    if 'invalid_grant' in low or 'invalid login' in low:
+        return (
+            'Wrong email or password. Use "Forgot password?" below if you need to reset it.'
+        )
+    if 'email not confirmed' in low:
+        return (
+            'Email not confirmed yet — check your inbox (or spam folder) or resend the confirmation email below.'
+        )
+    if 'user already registered' in low or 'already been registered' in low:
+        return 'An account with this email already exists — try signing in.'
+    if 'password should be at least' in low:
+        return 'Password too short (minimum 6 characters).'
+    if 'invalid email' in low or 'unable to validate email' in low:
+        return 'Please enter a valid email address.'
+    if 'signups not allowed' in low or 'signup is disabled' in low:
+        return 'New sign-ups are currently disabled in Supabase Auth settings.'
+    if 'unsupported provider' in low or 'provider is not enabled' in low:
+        return 'Google sign-in is not enabled in Supabase Auth settings.'
+    if (
+        'name or service not known' in low
+        or 'temporary failure in name resolution' in low
+        or 'getaddrinfo failed' in low
+        or 'connecterror' in low
+        or 'connection refused' in low
+        or 'timed out' in low
+        or 'network is unreachable' in low
+    ):
+        return (
+            'Could not reach Supabase Auth. Check your internet/Docker DNS connection and try again.'
+        )
+    if 'rate limit' in low or 'too many requests' in low or 'over_email_send_rate_limit' in low:
+        return 'Too many attempts — please wait a minute and try again.'
     return msg
