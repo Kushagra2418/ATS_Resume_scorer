@@ -163,16 +163,49 @@ def sign_up_with_password(email: str, password: str) -> Dict[str, Any]:
     validation_err = _validate_credentials(normalized_email, password, is_signup=True)
     if validation_err:
         return {'error': validation_err}
+
+    # Prefer the backend admin endpoint so accounts are created as confirmed
+    # immediately without sending a Gmail verification link.
+    from frontend.services import api_client
+
+    backend_url = api_client._backend_url().rstrip('/')
     try:
-        resp = get_client().auth.sign_up(
+        resp = httpx.post(
+            f'{backend_url}/api/v1/auth/signup',
+            json={'email': normalized_email, 'password': password},
+            timeout=15,
+        )
+    except Exception as exc:
+        logger.warning(f'Backend signup failed: {exc}')
+        return {
+            'error': 'Could not reach the backend server to create your account. Make sure the backend is running.'
+        }
+
+    if resp.status_code in (200, 201):
+        session = sign_in_with_password(normalized_email, password)
+        if 'error' in session:
+            return {
+                'error': f'Account was saved, but automatic sign-in failed: {session["error"]}'
+            }
+        return session
+
+    if resp.status_code != 503:
+        try:
+            detail = resp.json().get('detail') or resp.text
+        except Exception:
+            detail = resp.text
+        return {'error': str(detail)}
+
+    # Fallback when backend has no SUPABASE_KEY configured (requires Supabase
+    # email confirmation to be disabled in the dashboard for instant login).
+    try:
+        auth_resp = get_client().auth.sign_up(
             {'email': normalized_email, 'password': password}
         )
-        if resp.session and resp.user:
-            return _session_dict(resp.session, resp.user)
-        if resp.user:
-            # When email confirmations are enabled, Supabase returns a user with
-            # an empty `identities` list if the email is already registered.
-            identities = getattr(resp.user, 'identities', None)
+        if auth_resp.session and auth_resp.user:
+            return _session_dict(auth_resp.session, auth_resp.user)
+        if auth_resp.user:
+            identities = getattr(auth_resp.user, 'identities', None)
             if identities is not None and len(identities) == 0:
                 return {
                     'error': (
@@ -344,5 +377,8 @@ def _humanize(exc: Exception) -> str:
             'Could not reach Supabase Auth. Check your internet/Docker DNS connection and try again.'
         )
     if 'rate limit' in low or 'too many requests' in low or 'over_email_send_rate_limit' in low:
-        return 'Too many attempts — please wait a minute and try again.'
+        return (
+            'Supabase email rate limit reached — wait and try later, or reset your '
+            'password directly in Supabase Dashboard → Authentication → Users.'
+        )
     return msg

@@ -96,6 +96,77 @@ async def get_user_history(user_id: str) -> List[Dict]:
         logger.error(f"Failed to fetch history from Supabase: {exc}")
         return []
 
+async def create_confirmed_user(email: str, password: str) -> Dict:
+    """Create a Supabase Auth user with email already confirmed (no Gmail verification)."""
+    headers = _get_headers()
+    if not headers:
+        return {
+            "error": "Supabase service role key is not configured on the backend.",
+            "status_code": 503,
+        }
+
+    url = f"{SUPABASE_URL.rstrip('/')}/auth/v1/admin/users"
+    payload = {
+        "email": email,
+        "password": password,
+        "email_confirm": True,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(url, headers=headers, json=payload)
+
+        if response.status_code in (200, 201):
+            data = response.json()
+            return {
+                "user_id": str(data.get("id", "")),
+                "email": data.get("email", email),
+            }
+
+        try:
+            body = response.json()
+            msg = (
+                body.get("msg")
+                or body.get("error_description")
+                or body.get("message")
+                or response.text
+            )
+            error_code = str(body.get("error_code", "")).lower()
+        except Exception:
+            msg = response.text
+            error_code = ""
+
+        low = str(msg).lower()
+        if (
+            response.status_code == 422
+            and (
+                "email_exists" in error_code
+                or "already been registered" in low
+                or "already exists" in low
+                or "user already registered" in low
+            )
+        ):
+            return {
+                "error": "An account with this email already exists — try signing in.",
+                "status_code": 409,
+            }
+
+        if "password" in low and ("short" in low or "at least" in low):
+            return {
+                "error": "Password too short (minimum 6 characters).",
+                "status_code": 400,
+            }
+
+        logger.warning(f"Supabase admin user creation failed ({response.status_code}): {msg}")
+        return {"error": str(msg), "status_code": 400}
+    except Exception as exc:
+        logger.error(f"Failed to create Supabase user: {exc}")
+        return {
+            "error": "Could not reach Supabase Auth. Check your internet/Docker DNS connection and try again.",
+            "status_code": 502,
+        }
+
+
 async def delete_analysis(analysis_id: str, user_id: str) -> bool:
     headers = _get_headers()
     if not headers:

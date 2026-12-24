@@ -182,24 +182,6 @@ with st.sidebar:
                         )
                     st.rerun()
 
-            with st.expander("Resend confirmation email"):
-                with st.form("resend_form", clear_on_submit=False):
-                    resend_email = st.text_input(
-                        "Email address",
-                        value=st.session_state.get("signin_email", ""),
-                        key="resend_email",
-                    )
-                    submitted_resend = st.form_submit_button("Resend email", use_container_width=True)
-                if submitted_resend:
-                    res = supabase_client.resend_confirmation_email(resend_email)
-                    if "error" in res:
-                        st.session_state.auth_error = res["error"]
-                    else:
-                        st.session_state.auth_info = (
-                            f"Confirmation email resent to {res['email']} — check your inbox (and spam folder)."
-                        )
-                    st.rerun()
-
         with tab_up:
             with st.form("signup_form", clear_on_submit=False):
                 email_up = st.text_input("Email", key="signup_email")
@@ -218,6 +200,7 @@ with st.sidebar:
                     st.session_state.refresh_token = result["refresh_token"]
                     st.session_state.user_id       = result["user_id"]
                     st.session_state.user_email    = result["email"]
+                    st.session_state.auth_info     = f"Account created and signed in as {result['email']}!"
                 st.rerun()
 
         oauth = supabase_client.google_oauth_url()

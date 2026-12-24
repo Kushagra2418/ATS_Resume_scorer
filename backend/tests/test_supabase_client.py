@@ -19,7 +19,7 @@ class SupabaseClientAuthTests(unittest.TestCase):
             ("Signups not allowed for this instance", "disabled"),
             ("Unsupported provider: provider is not enabled", "not enabled"),
             ("[Errno -2] Name or service not known", "Could not reach Supabase Auth"),
-            ("email rate limit exceeded", "Too many attempts"),
+            ("email rate limit exceeded", "rate limit reached"),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -36,32 +36,52 @@ class SupabaseClientAuthTests(unittest.TestCase):
             res = supabase_client.sign_up_with_password("a@b.com", "123")
             self.assertIn("minimum 6 characters", res["error"])
 
-    def test_sign_up_detects_duplicate_user_with_empty_identities(self):
+    def test_sign_up_creates_confirmed_user_via_backend_and_signs_in(self):
+        backend_resp = MagicMock(status_code=201)
+        backend_resp.json.return_value = {"user_id": "u1", "email": "new@example.com"}
+        session = {
+            "access_token": "acc",
+            "refresh_token": "ref",
+            "user_id": "u1",
+            "email": "new@example.com",
+        }
+        with patch.object(supabase_client, "_missing_config", return_value=None), patch.object(
+            supabase_client.httpx, "post", return_value=backend_resp
+        ) as mock_post, patch.object(
+            supabase_client, "sign_in_with_password", return_value=session
+        ) as mock_signin:
+            res = supabase_client.sign_up_with_password("  New@Example.com ", "secret123")
+            self.assertEqual(res, session)
+            mock_post.assert_called_once()
+            self.assertEqual(
+                mock_post.call_args.kwargs["json"],
+                {"email": "new@example.com", "password": "secret123"},
+            )
+            mock_signin.assert_called_once_with("new@example.com", "secret123")
+
+    def test_sign_up_returns_backend_conflict_error(self):
+        backend_resp = MagicMock(status_code=409)
+        backend_resp.json.return_value = {"detail": "An account with this email already exists — try signing in."}
+        with patch.object(supabase_client, "_missing_config", return_value=None), patch.object(
+            supabase_client.httpx, "post", return_value=backend_resp
+        ):
+            res = supabase_client.sign_up_with_password("dup@example.com", "secret123")
+            self.assertIn("already exists", res["error"])
+
+    def test_sign_up_falls_back_when_backend_lacks_service_key(self):
+        backend_resp = MagicMock(status_code=503)
         fake_client = MagicMock()
         fake_client.auth.sign_up.return_value = SimpleNamespace(
             session=None,
             user=SimpleNamespace(id="u1", email="dup@example.com", identities=[]),
         )
         with patch.object(supabase_client, "_missing_config", return_value=None), patch.object(
+            supabase_client.httpx, "post", return_value=backend_resp
+        ), patch.object(
             supabase_client, "get_client", return_value=fake_client
         ):
-            res = supabase_client.sign_up_with_password("  DUP@Example.com ", "secret123")
+            res = supabase_client.sign_up_with_password("DUP@Example.com", "secret123")
             self.assertIn("already exists", res["error"])
-            fake_client.auth.sign_up.assert_called_once_with(
-                {"email": "dup@example.com", "password": "secret123"}
-            )
-
-    def test_sign_up_returns_pending_confirmation_for_new_user(self):
-        fake_client = MagicMock()
-        fake_client.auth.sign_up.return_value = SimpleNamespace(
-            session=None,
-            user=SimpleNamespace(id="u1", email="new@example.com", identities=[{"id": "i1"}]),
-        )
-        with patch.object(supabase_client, "_missing_config", return_value=None), patch.object(
-            supabase_client, "get_client", return_value=fake_client
-        ):
-            res = supabase_client.sign_up_with_password("New@Example.com", "secret123")
-            self.assertEqual(res, {"pending_confirmation": True, "email": "new@example.com"})
 
     def test_google_oauth_url_blocked_when_provider_disabled(self):
         fake_resp = MagicMock(status_code=200)
