@@ -112,6 +112,20 @@ streamlit run frontend/streamlit_app.py
 
 The app opens at `http://localhost:8501`.
 
+### Run with Docker Compose
+
+1. Copy `.env.example` to `.env` and fill in your Supabase credentials (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_KEY`, and optionally `SUPABASE_JWT_SECRET`, `GROQ_API_KEY`, `GROQ_MODEL`).
+2. Keep `AUTH_REDIRECT_URL=http://localhost:8502` matching the Docker frontend port (and add `http://localhost:8502` to **Authentication → URL Configuration → Redirect URLs** in Supabase).
+3. Build and start both services:
+
+```bash
+docker compose up --build -d
+```
+
+The frontend opens at `http://localhost:8502` and the backend API at `http://localhost:8000/docs` (inside Compose, the frontend reaches the backend at `http://backend:8000`).
+
+> **Note:** Google sign-in is only shown when the Google provider is enabled in your Supabase project (**Authentication → Providers → Google**).
+
 ## Notes
 
 - Never commit `.env` or `secrets.toml`; they contain API keys.

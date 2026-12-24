@@ -1,0 +1,19 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+**/.streamlit/secrets.toml
+venv/
+.venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.vscode/
+.idea/
+*.log
+datasets/
+jupyter notebook/
+dataset.xlsx
+model_explanation_guide.pdf

@@ -23,9 +23,11 @@ for key, default in [
     ("user_email", None),
     ("auth_error", None),
     ("auth_info", None),
+    ("password_recovery", False),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
+
 
 def _clear_query_params() -> None:
     """Clear URL query params across Streamlit versions."""
@@ -41,26 +43,35 @@ def _clear_query_params() -> None:
             pass
 
 
-# If we just came back from Google OAuth, Supabase appends `?code=<authcode>`
-# to the redirect URL. Exchange it for a session before rendering anything.
+# If we just came back from Google OAuth or an email confirmation / recovery link,
+# Supabase appends `?code=<authcode>` to the redirect URL.
 query_params = st.query_params if hasattr(st, "query_params") else {}
 auth_code = query_params.get("code") if hasattr(query_params, "get") else None
-if not st.session_state.access_token and auth_code:
+link_type = query_params.get("type") if hasattr(query_params, "get") else None
+auth_err_desc = query_params.get("error_description") if hasattr(query_params, "get") else None
+if auth_err_desc:
+    _clear_query_params()
+    st.session_state.auth_error = str(auth_err_desc)
+elif not st.session_state.access_token and auth_code:
     from frontend.services import supabase_client
     result = supabase_client.exchange_code_for_session(auth_code)
 
     # Always clear the ?code= param so a refresh doesn't try to re-exchange.
     _clear_query_params()
     if "error" in result:
-        st.session_state.auth_error = f"Google sign-in failed: {result['error']}"
+        st.session_state.auth_error = f"Sign-in link failed: {result['error']}"
     else:
         st.session_state.access_token  = result["access_token"]
         st.session_state.refresh_token = result["refresh_token"]
         st.session_state.user_id       = result["user_id"]
         st.session_state.user_email    = result["email"]
+        if link_type == "recovery" or result.get("redirect_type") == "recovery":
+            st.session_state.password_recovery = True
+            st.session_state.auth_info = "Recovery link verified — set a new password below."
         st.rerun()
 
-#Load custom CSS
+
+# Load custom CSS
 def load_css():
     try:
         css_path = Path(__file__).parent / 'assets' / 'styles.css'
@@ -68,6 +79,7 @@ def load_css():
             return f'<style>{f.read()}</style>'
     except FileNotFoundError:
         return ''
+
 
 st.markdown(load_css(), unsafe_allow_html=True)
 
@@ -78,45 +90,62 @@ if 'current_view' not in st.session_state:
 # Sidebar navigation
 with st.sidebar:
     st.markdown("## Navigation")
-    
+
     if st.button("🏠 Home", use_container_width=True):
         st.session_state.current_view = 'landing'
         st.rerun()
-    
+
     if st.button("🎯 ATS Scorer", use_container_width=True):
         st.session_state.current_view = 'scorer'
         st.rerun()
-    
+
     if st.button("📊 History", use_container_width=True):
         st.session_state.current_view = 'history'
         st.rerun()
-    
+
     if st.button("📚 Resources", use_container_width=True):
         st.session_state.current_view = 'resources'
         st.rerun()
-    
+
     st.markdown("---")
     st.markdown("### 👤 Account")
 
     from frontend.services import supabase_client
 
+    if st.session_state.auth_error:
+        st.error(st.session_state.auth_error)
+        st.session_state.auth_error = None
+    if st.session_state.auth_info:
+        st.info(st.session_state.auth_info)
+        st.session_state.auth_info = None
+
     if st.session_state.access_token:
-        # Signed-in state: show email + sign-out button.
+        # Signed-in state: show email, password update, and sign-out button.
         st.caption(f"Signed in as **{st.session_state.user_email}**")
+        with st.expander("Change password", expanded=st.session_state.password_recovery):
+            with st.form("change_pw_form", clear_on_submit=True):
+                new_pw = st.text_input("New password (min 6 chars)", type="password", key="new_pw")
+                confirm_pw = st.text_input("Confirm password", type="password", key="confirm_pw")
+                submitted_pw = st.form_submit_button("Update password", use_container_width=True)
+            if submitted_pw:
+                if new_pw != confirm_pw:
+                    st.session_state.auth_error = "Passwords do not match."
+                else:
+                    res = supabase_client.update_password(st.session_state.access_token, new_pw)
+                    if "error" in res:
+                        st.session_state.auth_error = res["error"]
+                    else:
+                        st.session_state.password_recovery = False
+                        st.session_state.auth_info = "Password updated successfully."
+                st.rerun()
         if st.button("Sign out", use_container_width=True):
             supabase_client.sign_out()
             for k in ("access_token", "refresh_token", "user_id", "user_email"):
                 st.session_state[k] = None
+            st.session_state.password_recovery = False
             st.rerun()
     else:
-        # Signed-out state: tabs for sign-in vs sign-up + Google OAuth button.
-        if st.session_state.auth_error:
-            st.error(st.session_state.auth_error)
-            st.session_state.auth_error = None
-        if st.session_state.auth_info:
-            st.info(st.session_state.auth_info)
-            st.session_state.auth_info = None
-
+        # Signed-out state: tabs for sign-in vs sign-up + optional Google OAuth button.
         tab_in, tab_up = st.tabs(["Sign in", "Sign up"])
 
         with tab_in:
@@ -134,6 +163,24 @@ with st.sidebar:
                     st.session_state.user_id       = result["user_id"]
                     st.session_state.user_email    = result["email"]
                 st.rerun()
+
+            with st.expander("Forgot password?"):
+                with st.form("reset_pw_form", clear_on_submit=False):
+                    reset_email = st.text_input(
+                        "Account email",
+                        value=st.session_state.get("signin_email", ""),
+                        key="reset_email",
+                    )
+                    submitted_reset = st.form_submit_button("Send reset link", use_container_width=True)
+                if submitted_reset:
+                    res = supabase_client.reset_password_for_email(reset_email)
+                    if "error" in res:
+                        st.session_state.auth_error = res["error"]
+                    else:
+                        st.session_state.auth_info = (
+                            f"Password reset link sent to {res['email']} — check your inbox (and spam folder)."
+                        )
+                    st.rerun()
 
         with tab_up:
             with st.form("signup_form", clear_on_submit=False):
@@ -153,15 +200,17 @@ with st.sidebar:
                     st.session_state.refresh_token = result["refresh_token"]
                     st.session_state.user_id       = result["user_id"]
                     st.session_state.user_email    = result["email"]
+                    st.session_state.auth_info     = f"Account created and signed in as {result['email']}!"
                 st.rerun()
-
-        st.markdown("<div style='text-align:center; margin: 8px 0; color:#94a3b8;'>or</div>",
-                    unsafe_allow_html=True)
 
         oauth = supabase_client.google_oauth_url()
         if "error" in oauth:
             st.caption(f"Google sign-in unavailable: {oauth['error']}")
         else:
+            st.markdown(
+                "<div style='text-align:center; margin: 8px 0; color:#94a3b8;'>or</div>",
+                unsafe_allow_html=True,
+            )
             st.link_button(
                 "Continue with Google",
                 url=oauth["url"],
@@ -170,21 +219,17 @@ with st.sidebar:
 
 # Main content area - render based on current view
 if st.session_state.current_view == 'landing':
-    # Import and render landing page
     from frontend.views import landing
     landing.render()
 
 elif st.session_state.current_view == 'scorer':
-    # Import and render scorer page
     from frontend.views import scorer
     scorer.render()
 
 elif st.session_state.current_view == 'history':
-    # Import and render history page
     from frontend.views import history
     history.render()
 
 elif st.session_state.current_view == 'resources':
-    # Import and render resources page
     from frontend.views import resources
     resources.render()

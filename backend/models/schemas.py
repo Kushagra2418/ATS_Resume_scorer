@@ -32,6 +32,11 @@ class IssueDetail(BaseModel):
     action_items: List[str] = []
     example_improvement: str
 
+class SignUpRequest(BaseModel):
+    email: str
+    password: str
+
+
 class AnalysisResponse(BaseModel):
     ATS_score: float
     component_scores: ComponentScores

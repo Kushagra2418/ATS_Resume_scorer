@@ -4,7 +4,13 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
 from backend.api.auth import get_current_user
-from backend.models.schemas import AnalysisResponse, ComponentScores, JDComparison, SkillValidationDetails
+from backend.models.schemas import (
+    AnalysisResponse,
+    ComponentScores,
+    JDComparison,
+    SignUpRequest,
+    SkillValidationDetails,
+)
 from backend.utils.file_utils import (
     get_default_grammar_results,
     get_default_location_results,
@@ -120,6 +126,28 @@ async def analyze_resume(
         logger.warning(f'History save failed (non-blocking): {exc}')
 
     return response
+
+@router.post('/auth/signup', status_code=201)
+async def signup_user(payload: SignUpRequest):
+    """Create a Supabase Auth account immediately confirmed (skips email verification)."""
+    email = (payload.email or '').strip().lower()
+    password = payload.password or ''
+
+    if not email or '@' not in email or '.' not in email.split('@')[-1]:
+        raise HTTPException(status_code=400, detail='Please enter a valid email address.')
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail='Password too short (minimum 6 characters).')
+
+    from backend.database.supabase_db import create_confirmed_user
+
+    result = await create_confirmed_user(email, password)
+    if 'error' in result:
+        raise HTTPException(
+            status_code=int(result.get('status_code', 400)),
+            detail=result['error'],
+        )
+    return result
+
 
 @router.get('/health')
 async def health_check(request: Request):
